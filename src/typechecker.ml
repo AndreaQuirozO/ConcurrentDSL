@@ -58,7 +58,7 @@ let require_above st base l what =
   match base with
   | Zero -> ()
   | Above t ->
-      less st t l (Printf.sprintf "%s is used inside the body of %s" what (descr st t))
+      less st t l (Printf.sprintf "%s happens inside the body of %s" what (descr st t))
 
 let held_below st (g : env) h l what =
   SSet.iter

@@ -60,6 +60,9 @@ let () =
   lex_fails "uppercase identifier rejected" "X";
   lex_fails "unterminated comment" "x /* oops";
   lex_fails "lone '!' rejected" "x ! y";
+  lex_fails "integer literal that does not fit in an OCaml int" "x := 99999999999999999999";
+  expect_tokens "largest OCaml int is accepted" "4611686018427387903"
+    [Parser.INT max_int; Parser.EOF];
   check "error message reports the right line"
     (try ignore (tokens "x\n\n#"); false
      with Lexer.LexingError m -> contains m "line 3");

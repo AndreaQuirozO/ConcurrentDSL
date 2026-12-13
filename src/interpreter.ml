@@ -82,8 +82,10 @@ let rec evalb g l b : bool =
   | Greater (a1, a2) -> evala g l a1 > evala g l a2
   | GreaterEq (a1, a2) -> evala g l a1 >= evala g l a2
   | Not b -> not (evalb g l b)
-  | And (b1, b2) -> evalb g l b1 && evalb g l b2
-  | Or (b1, b2) -> evalb g l b1 || evalb g l b2
+  (* Both operands are always evaluated, as in the semantics (no short-circuit):
+     [false and y > 0] with y unbound is a fault, not [false]. *)
+  | And (b1, b2) -> let v1 = evalb g l b1 in let v2 = evalb g l b2 in v1 && v2
+  | Or (b1, b2) -> let v1 = evalb g l b1 in let v2 = evalb g l b2 in v1 || v2
 
 (* ---------- local step  ⟨Π,h,γ⟩ → ⟨Π',h',γ'⟩ ---------- *)
 
@@ -185,18 +187,152 @@ let run ?(fuel = 100_000) ?(pick = first) (g : global) : status * global =
   in
   go fuel g
 
-(* Explore EVERY interleaving; returns the distinct outcomes.
-   Exponential in the number of steps: use on small programs only. *)
-let explore ?(depth = 200) (g : global) : outcome list =
-  let rec go d g =
-    if all_done g then [ (Terminated, final_heap g) ]
-    else if d = 0 then [ (OutOfFuel, final_heap g) ]
-    else match successors g with
-      | [] -> [ (Deadlock, final_heap g) ]
-      | s -> List.concat_map (fun (_, g') -> go (d - 1) g') s
+(* ---------- exhaustive exploration of the state space ---------- *)
+
+(* Memoisation key of a global configuration.
+   Heap addresses, lock ids and thread ids are allocated in the order in which
+   the threads happen to run, so the SAME logical state can be reached with
+   permuted ids (e.g. two workers allocating their private variables in either
+   order). The rules only ever compare these ids for equality or pick a fresh
+   one, so configurations that are equal up to a renaming of addresses, lock
+   ids and thread ids have the same behaviour. The key therefore renames them
+   in a canonical order: threads by a traversal from main through the thread
+   stores, then addresses and lock ids in order of first occurrence. Heap cells
+   that no thread can name are dropped (they can never be read again).
+   (Maps are converted to sorted lists: maps with equal bindings can have
+   different tree shapes, so the records cannot be compared with (=).) *)
+type key = ((var * int) list * (var * int) list * (var * int) list * int list * com) list
+           * int list
+
+let canonical (g : global) : key =
+  let renamer () =
+    let tbl = Hashtbl.create 16 and next = ref 0 in
+    let get x = match Hashtbl.find_opt tbl x with
+      | Some y -> y
+      | None -> let y = !next in Hashtbl.add tbl x y; incr next; y in
+    (tbl, next, get) in
+  let tids, _, tid = renamer () in
+  let order = ref [] in
+  let rec visit n =
+    if IntMap.mem n g.pi && not (Hashtbl.mem tids n) then begin
+      ignore (tid n); order := n :: !order;
+      StrMap.iter (fun _ m -> visit m) (IntMap.find n g.pi).st
+    end in
+  visit main_id;
+  IntMap.iter (fun n _ -> visit n) g.pi;           (* threads with no handle left *)
+  let addrs, naddrs, addr = renamer () in
+  let _, _, lid = renamer () in
+  let thread n =
+    let l = IntMap.find n g.pi in
+    let si = List.map (fun (x, a) -> (x, addr a)) (StrMap.bindings l.si) in
+    let sl = List.map (fun (x, k) -> (x, lid k)) (StrMap.bindings l.sl) in
+    let st = List.map (fun (x, m) ->
+        (x, match Hashtbl.find_opt tids m with Some i -> i | None -> -1 - m))
+        (StrMap.bindings l.st) in
+    let locked = List.sort compare (List.map lid (IntSet.elements l.locked)) in
+    (si, sl, st, locked, l.c) in
+  let threads = List.map thread (List.rev !order) in
+  let cells = Array.make !naddrs 0 in
+  Hashtbl.iter (fun a i -> cells.(i) <- IntMap.find a g.heap) addrs;
+  (threads, Array.to_list cells)
+
+module StateTbl = Hashtbl.Make (struct
+  type t = key
+  let equal a b = compare a b = 0   (* [compare] short-cuts on shared subterms *)
+  let hash = Hashtbl.hash_param 64 512
+end)
+
+(* The command a thread is about to execute: head(c1; c2) = head(c1). *)
+let rec head c = match c with Seq (Skip, c2) -> Seq (Skip, c2) | Seq (c1, _) -> head c1 | c -> c
+
+(* One-line description of the command that a step of [l] executes. *)
+let describe_head l =
+  let b = Pprint.strBexp and a = Pprint.strAexp in
+  match head l.c with
+  | Skip -> "skip"
+  | Seq _ -> "skip; ..."                      (* SeqSkip *)
+  | Assign (x, e) -> x ^ " := " ^ a e
+  | If (c, _, _) -> "if " ^ b c ^ " ..."
+  | While (c, _) -> "while " ^ b c ^ " ..."
+  | Spawn (x, _) -> x ^ " := spawn { ... }"
+  | Join x -> "join " ^ x
+  | CreateLock x -> x ^ " := create_lock()"
+  | Lock x -> "lock " ^ x
+  | Unlock x -> "unlock " ^ x
+
+(* A schedule: the sequence of (thread id, command executed) global steps. *)
+type trace = (int * string) list
+
+type report = {
+  outcomes : outcome list;          (* distinct (status, main thread's variables) *)
+  states : int;                     (* distinct configurations visited *)
+  complete : bool;                  (* false iff the state limit was reached *)
+  witness : (trace * global) option;(* a schedule reaching a deadlock, if any *)
+}
+
+(* Explore EVERY interleaving, as a depth-first search over distinct global
+   configurations. Configurations reached by several schedules are explored
+   once, so the cost is the number of reachable states, not the number of
+   schedules. Outcomes:
+   - Terminated: every thread is terminated;
+   - Deadlock: some thread is unfinished and no thread can step;
+   - OutOfFuel: a schedule that never ends (the search found a cycle, e.g. a
+     loop that can spin forever) or, if [complete = false], a configuration
+     that was not explored because [max_states] was reached.
+   A fault (Runtime_error) in any reachable configuration aborts the search. *)
+let explore_report ?(max_states = 1_000_000) (g0 : global) : report =
+  let color = StateTbl.create 4096 in       (* 1: on the DFS stack, 2: done *)
+  let found = Hashtbl.create 16 in
+  let add o = Hashtbl.replace found o () in
+  let witness = ref None and complete = ref true and count = ref 0 in
+  let stack = Stack.create () in
+  let visit g trace =
+    let k = canonical g in
+    incr count;
+    if all_done g then (add (Terminated, final_heap g); StateTbl.replace color k 2)
+    else
+      match successors g with
+      | [] ->
+          add (Deadlock, final_heap g);
+          if !witness = None then witness := Some (List.rev trace, g);
+          StateTbl.replace color k 2
+      | s ->
+          StateTbl.replace color k 1;
+          let labelled = List.map (fun (n, g') -> (n, describe_head (IntMap.find n g.pi), g')) s in
+          Stack.push (k, trace, labelled) stack
   in
-  List.sort_uniq compare (go depth g)
+  visit g0 [];
+  while not (Stack.is_empty stack) do
+    let k, trace, todo = Stack.pop stack in
+    match todo with
+    | [] -> StateTbl.replace color k 2
+    | (n, label, g') :: rest ->
+        Stack.push (k, trace, rest) stack;
+        (match StateTbl.find_opt color (canonical g') with
+         | Some 1 -> add (OutOfFuel, final_heap g')   (* cycle: a schedule runs forever *)
+         | Some _ -> ()                                (* already explored *)
+         | None ->
+             if !count >= max_states then (complete := false; add (OutOfFuel, final_heap g'))
+             else visit g' ((n, label) :: trace))
+  done;
+  let outcomes = Hashtbl.fold (fun o () acc -> o :: acc) found [] |> List.sort_uniq compare in
+  { outcomes; states = !count; complete = !complete; witness = !witness }
+
+(* The distinct outcomes over all interleavings. *)
+let explore ?max_states g : outcome list = (explore_report ?max_states g).outcomes
 
 (* Just the set of statuses over all interleavings. *)
-let statuses ?depth g : status list =
-  List.sort_uniq compare (List.map fst (explore ?depth g))
+let statuses ?max_states g : status list =
+  List.sort_uniq compare (List.map fst (explore ?max_states g))
+
+(* For a deadlocked configuration: each unfinished thread, the command it is
+   stuck on, and the locks it holds (by the names it uses for them). *)
+let blocked_threads (g : global) : (int * string * var list) list =
+  IntMap.fold
+    (fun n l acc ->
+       if terminated l then acc
+       else
+         let held = StrMap.fold (fun x id acc -> if IntSet.mem id l.locked then x :: acc else acc) l.sl [] in
+         (n, describe_head l, List.rev held) :: acc)
+    g.pi []
+  |> List.rev

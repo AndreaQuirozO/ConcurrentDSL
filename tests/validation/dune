@@ -1,3 +1,4 @@
 (tests
- (names test_lexer test_parser test_pprint test_interpreter test_smallstep test_typechecker)
+ (names test_lexer test_parser test_pprint test_interpreter test_smallstep test_typechecker
+        test_soundness)
  (libraries dsl))

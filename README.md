@@ -20,7 +20,7 @@ Concurrent programming with shared memory and explicit locks is prone to deadloc
 * **Concurrency primitives**: thread creation (`spawn`), synchronization (`join`), and non-block-structured locks (`create_lock`, `lock`, `unlock`).
 * **Formal small-step semantics**: a local step relation (→) for one thread and a non-deterministic global step relation (⇒) for the whole program, over a shared heap.
 * **Static deadlock elimination**: a type system with lock/thread levels and lock obligations. Levels are **inferred**: the checker generates constraints `level(a) < level(b)` and rejects a program if they contain a cycle.
-* **An interpreter that can explore every schedule**, used to check the type system against real behaviour.
+* **An interpreter that can explore every schedule** (a memoised search over all reachable configurations). It is used to check the type system against real behaviour, and it prints a deadlocking schedule when there is one.
 
 The type system guarantees **deadlock freedom**. It does not guarantee data-race freedom: locks are plain mutexes and are not tied to specific variables.
 
@@ -102,7 +102,7 @@ The judgment is `Γ, H, base ⊢ c ⇒ Γ', H'`, where `Γ` maps variables to `i
 
 **Limitations:** the system is conservative (some deadlock-free programs are rejected, for example a lock that is never released). It tracks lock obligations, not thread obligations, so an unjoined thread is allowed. It does not prevent data races.
 
-The type sytem is written out in the report (`doc/documentation.pdf`).
+The type system is written out in the report (`doc/documentation.pdf`).
 
 ---
 
@@ -122,20 +122,29 @@ The type sytem is written out in the report (`doc/documentation.pdf`).
 │   └── dune
 ├── tests/
 │   ├── deadlock/
-│   │   ├── positive/        # Programs that must be accepted and never deadlock
-│   │   └── negative/        # Programs that must be rejected and really can deadlock
-│   ├── functional/          # Programs (*.dsl) with expected output (*.expected), run by `make functional`
+│   │   ├── positive/        # programs that must be accepted and never deadlock
+│   │   ├── negative/        # programs that must be rejected and really can deadlock
+│   │   └── conservative/    # programs that are rejected although they never deadlock
+│   ├── functional/          # programs (*.dsl) with expected output (*.expected), run by `make functional`
 │   └── validation/          # OCaml unit tests, one file per module
-│       ├── helpers.ml       # Shared test harness
+│       ├── helpers.ml       # shared test harness
 │       ├── test_lexer.ml
 │       ├── test_parser.ml
 │       ├── test_pprint.ml
 │       ├── test_interpreter.ml
 │       ├── test_smallstep.ml    # one test per semantic rule
 │       ├── test_typechecker.ml
+│       ├── test_soundness.ml    # randomised: well typed => no deadlock/fault
 │       └── dune
+├── demo/                    # application programs (Fibonacci, bank, philosophers)
+│   ├── positive/            # accepted, deadlock free (+ .expected outputs)
+│   ├── negative/            # rejected, really deadlock
+│   ├── conservative/        # rejected, but safe
+│   └── race/                # well typed and deadlock free, but racy
 ├── doc/
-│   └── design.pdf           # CS-462 design document and reports
+│   ├── documentation.pdf    # report: syntax, semantics, type system, soundness proof
+│   └── implementation.md    # implementation decisions, validation, limitations
+├── DEMO.md                  # step-by-step guide to run the tests and the demo
 ├── dune-project
 ├── Makefile
 └── README.md
@@ -145,7 +154,7 @@ The type sytem is written out in the report (`doc/documentation.pdf`).
 
 1. **AST**: algebraic data types for expressions, commands, threads and locks.
 2. **Lexer & Parser**: `ocamllex` and `ocamlyacc` turn source text into an AST.
-3. **Interpreter**: `step` implements the local rules, `successors` the global rule, `run` follows one schedule (random or first), and `explore` follows **every** schedule and returns each reachable `(status, final heap)`. Status is `Terminated`, `Deadlock` or `OutOfFuel`. Faults (unbound variable, `unlock` of a lock not held, `join` of a missing thread) raise `Runtime_error`.
+3. **Interpreter**: `step` implements the local rules, `successors` the global rule, `run` follows one schedule (random or first), and `explore_report` / `explore` follow **every** schedule. They search the reachable configurations depth-first, visit each one once (up to renaming of addresses, lock ids and thread ids), and return each reachable `(status, final heap)` together with a deadlocking schedule if there is one. Status is `Terminated`, `Deadlock` or `OutOfFuel` (a schedule that runs forever, or the state limit was reached). Faults (unbound variable, `unlock` of a lock not held, `join` of a missing thread) raise `Runtime_error`. See [`doc/implementation.md`](doc/implementation.md) for how this relates to the formal rules.
 4. **Type checker**: runs the typing rules, collects level constraints, and rejects programs whose constraints contain a cycle. The error message names the conflicting locks. On success it can report one valid level assignment (`check_levels`).
 
 ---
@@ -154,18 +163,18 @@ The type sytem is written out in the report (`doc/documentation.pdf`).
 
 ### Prerequisites
 
-* [OCaml](https://ocaml.org/) 4.14 or later
-* `dune` (3.0 or later)
+* [OCaml](https://ocaml.org/) 4.14 or later (tested with OCaml 5.4.1)
+* `dune` 3.0 or later (tested with dune 3.24)
 * `make`
 
-`ocamllex` and `ocamlyacc` come with the standard OCaml distribution.
+`ocamllex` and `ocamlyacc` come with the standard OCaml distribution. No other library is needed.
 
 ### Build
 
 ```bash
-git clone <repo-url>
-cd <repo>
-make            # builds ./dsl (a copy of _build/default/bin/main.exe)
+git clone https://github.com/AndreaQuirozO/ConcurrentDSL.git
+cd ConcurrentDSL
+make                     
 ```
 
 ---
@@ -173,11 +182,18 @@ make            # builds ./dsl (a copy of _build/default/bin/main.exe)
 ## Running the Language
 
 ```bash
-./dsl program.dsl                 # run one random schedule, print final variables and status
-./dsl --check program.dsl         # type check only
-./dsl --explore program.dsl       # type check, then try every schedule for a deadlock
-./dsl --deadlocks program.dsl     # skip the type check, try every schedule for a deadlock
+./dsl program.dsl                 # type check, then run ONE random schedule; print main's variables and the status
+./dsl --check program.dsl         # type check only; print the inferred lock/thread levels
+./dsl --explore program.dsl       # type check, then explore EVERY schedule
+./dsl --deadlocks program.dsl     # explore every schedule WITHOUT type checking
+./dsl --max-states N --explore program.dsl   # change the exploration bound (default 1000000)
 ```
+
+`--explore` and `--deadlocks` print how many distinct configurations were explored and then one of:
+
+* `no deadlock in any schedule`, followed by the final result (or all possible final results, if the program is not deterministic), and a note if some schedule can run forever;
+* `DEADLOCK possible`, followed by the synchronisation steps of a schedule that deadlocks, and, for each stuck thread, what it waits on and which locks it holds;
+* `exploration INCOMPLETE`, when the state limit was reached before every schedule was explored.
 
 Exit codes:
 
@@ -187,17 +203,21 @@ Exit codes:
 | 1 | type error or runtime error |
 | 2 | usage, lexical or syntax error |
 | 3 | a deadlock is possible in some schedule |
+| 4 | exploration incomplete (state limit reached, no deadlock found so far) |
 
-`--explore` and `--deadlocks` are exponential in program size, so use them on small programs. `./dsl program.dsl` runs a single random interleaving and can miss a deadlock that only some schedules reach.
+The cost of `--explore` and `--deadlocks` grows with the number of reachable configurations, which is exponential in the number of threads. Use them on small programs. `./dsl program.dsl` runs a single random interleaving and can miss a deadlock that only some schedules reach.
+
+A demo with accepted, rejected and racy example programs, and instructions to run them, is in [`DEMO.md`](DEMO.md).
 
 ---
 
 ## Running Tests
 
 ```bash
-dune build && dune test --force   # OCaml unit tests
-make test                         # deadlock tests
-make functional                   # functional tests
+make check          # everything below
+make unit           # OCaml unit tests (dune test --force)
+make test           # file-based deadlock tests (positive / negative / conservative)
+make functional     # file-based functional tests (expected output)
 ```
 
 **Unit tests (`tests/validation/`)**
@@ -210,6 +230,7 @@ make functional                   # functional tests
 | `test_smallstep.ml` | each semantic rule on a hand-built configuration: resulting state, blocked cases, faults |
 | `test_interpreter.ml` | whole programs under every schedule: final heaps, deadlocks, faults |
 | `test_typechecker.ml` | accepted/rejected programs, and soundness against `explore` |
+| `test_soundness.ml` | 600 random programs (fixed seed): every accepted one is explored and must never deadlock or fault |
 
 The type checker tests check each program twice: the checker's verdict, and the interpreter's `explore` result, so a label never depends on the checker alone:
 
@@ -219,14 +240,15 @@ The type checker tests check each program twice: the checker's verdict, and the 
 
 **File-based tests (`make test`)**
 
-* `tests/deadlock/positive/*.dsl` must be accepted and have no deadlock in any schedule.
-* `tests/deadlock/negative/*.dsl` must be rejected by the type checker **and** deadlock in some schedule.
+* `tests/deadlock/positive/*.dsl` and `demo/positive/*.dsl` must be accepted and have no deadlock in any schedule.
+* `tests/deadlock/negative/*.dsl` and `demo/negative/*.dsl` must be rejected by the type checker **and** deadlock in some schedule.
+* `tests/deadlock/conservative/*.dsl` and `demo/conservative/*.dsl` must be rejected although no schedule deadlocks.
 
 To add a case, drop a `.dsl` file in the right folder. A syntax error in a test file is reported as `FAILED`, not as a rejection.
 
 **Functional tests (`make functional`)**
 
-* Each `tests/functional/name.dsl` is run with `./dsl` and its output must match `tests/functional/name.expected` exactly (final variables sorted by name, then the status, e.g. `x = 6` / `terminated`).
+* Each `name.dsl` in `tests/functional/` or `demo/positive/` that has a `name.expected` next to it is run with `./dsl`, and its output must match `name.expected` exactly (final variables sorted by name, then the status, e.g. `x = 6` / `terminated`).
 * Programs must be well typed and give the same result in every schedule, since `./dsl` runs a single random one.
 
 To add a case, write `name.dsl`, work out its expected output by hand, and save it as `name.expected`.
@@ -238,8 +260,8 @@ To add a case, write `name.dsl`, work out its expected output by hand, and save 
 * [x] **Proposal**: initial proposal and design sketch.
 * [x] **Check-In #1 (Design)**: syntax, operational semantics (→, ⇒), type system draft, repo set-up.
 * [x] **Check-In #2 (Prototype)**: AST, `ocamllex`/`ocamlyacc` parser, small-step interpreter, type system formalization and implementation, deadlock test suite.
-* [ ] **Check-In #3 (Release Candidate)**: soundness proof, final test suite, report.
-* [ ] **Final Submission**: final report.
+* [x] **Check-In #3 (Release Candidate)**: soundness proof.
+* [ ] **Final Submission**: final test suit, demo, presentation and final report.
 
 ---
 

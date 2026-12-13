@@ -64,7 +64,9 @@ rule token = parse
 | "unlock"      { UNLOCK }
 | "create_lock" { CREATELOCK }
 | id as v     { VAR(v) }
-| num as n    { INT(int_of_string n) }
+| num as n    { match int_of_string_opt n with
+                | Some i -> INT i
+                | None -> error lexbuf "integer literal too large" }
 | eof         { EOF }
 | _ as c      { error lexbuf (Printf.sprintf "unrecognized character %C" c) }
 
