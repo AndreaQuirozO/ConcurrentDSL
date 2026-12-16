@@ -1,6 +1,6 @@
 .PHONY: dsl unit test functional check demo clean
 
-POSITIVE     = tests/deadlock/positive/*.dsl demo/positive/*.dsl
+POSITIVE     = tests/deadlock/positive/*.dsl demo/positive/*.dsl demo/termination/*.dsl
 NEGATIVE     = tests/deadlock/negative/*.dsl demo/negative/*.dsl
 CONSERVATIVE = tests/deadlock/conservative/*.dsl demo/conservative/*.dsl
 FUNCTIONAL   = tests/functional/*.dsl demo/positive/*.dsl
@@ -59,7 +59,7 @@ check: unit test functional
 
 # the demo: every program in demo/, with the tool's full output
 demo: dsl
-	@for f in demo/positive/*.dsl demo/race/*.dsl; do \
+	@for f in demo/positive/*.dsl demo/race/*.dsl demo/termination/*.dsl; do \
 	  echo "=================== ./dsl --explore $$f"; ./dsl --explore "$$f"; echo; \
 	done; \
 	for f in demo/negative/*.dsl demo/conservative/*.dsl; do \

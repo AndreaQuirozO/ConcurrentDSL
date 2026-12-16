@@ -359,6 +359,26 @@ no deadlock in any schedule
 
 (The correct value is F(0)+…+F(5) = 12.)
 
+**Deadlock free ≠ terminating** (`demo/termination/busy_wait.dsl`): main busy-waits
+until a worker sets `flag`. The program is well typed and never deadlocks, but under an
+unfair scheduler that never runs the worker, main spins forever.
+
+**Input:**
+
+```bash
+./dsl --explore demo/termination/busy_wait.dsl
+```
+
+**Output:**
+
+```text
+well typed
+explored 14 distinct configurations
+no deadlock in any schedule
+every terminating schedule ends with: flag = 1
+note: some schedules never terminate (a loop can run forever, e.g. a busy-wait under an unfair scheduler)
+```
+
 ---
 
 ## 2. Writing your own program
